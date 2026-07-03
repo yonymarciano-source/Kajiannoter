@@ -198,8 +198,8 @@ object AudioNoiseReducer {
             while (j and bit != 0) { j = j xor bit; bit = bit shr 1 }
             j = j xor bit
             if (i < j) {
-                real[i] = real[j].also { real[j] = real[i] }
-                imag[i] = imag[j].also { imag[j] = imag[i] }
+                var tmp = real[i]; real[i] = real[j]; real[j] = tmp
+                tmp = imag[i]; imag[i] = imag[j]; imag[j] = tmp
             }
         }
 
