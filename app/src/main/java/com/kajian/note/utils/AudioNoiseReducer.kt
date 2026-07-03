@@ -3,235 +3,178 @@ package com.kajian.note.utils
 import kotlin.math.*
 
 /**
- * AudioNoiseReducer — Pure Kotlin noise reduction tanpa native library.
+ * AudioNoiseReducer — Pure Kotlin spectral noise reduction.
+ * Tanpa native library, tanpa NDK, zero dependency.
  *
- * Menggunakan kombinasi:
- * 1. Spectral Subtraction — estimasi noise floor lalu kurangi dari sinyal
- * 2. Wiener Filter — smooth hasil supaya tidak ada musical noise
- *
- * Cocok untuk:
- * - Background noise stasioner (AC, kipas, hum)
- * - Reverb ringan-sedang di ruangan kajian
- * - Tidak butuh NDK/CMake, zero dependency
- *
- * Dipakai di:
- * - ContinuousGroqRecorder (mode Langsung Groq)
- * - AudioRecordManager (mode Rekam Dulu + Multi Speaker)
+ * Algoritma: Spectral Subtraction + Wiener temporal smoothing
+ * Target: background noise (AC, kipas, hum, reverb ringan)
  */
 object AudioNoiseReducer {
 
-    private const val TAG = "AudioNoiseReducer"
+    private const val FRAME_SIZE     = 512
+    private const val HOP_SIZE       = 256
+    private const val NOISE_FRAMES   = 8
+    private const val SUBTRACT_ALPHA = 1.8f
+    private const val FLOOR_GAIN     = 0.07f
+    private const val SMOOTH_ALPHA   = 0.85f
 
-    // FFT size — 512 samples @ 16kHz = 32ms frame
-    private const val FFT_SIZE = 512
-    private const val HOP_SIZE = FFT_SIZE / 2
-
-    // Noise estimation
-    private const val NOISE_FRAMES      = 10    // Estimasi noise dari 10 frame pertama
-    private const val NOISE_ALPHA       = 0.95f // Smoothing factor untuk noise floor update
-    private const val SUBTRACTION_ALPHA = 2.0f  // Seberapa agresif noise dikurangi
-    private const val SPECTRAL_FLOOR    = 0.05f // Minimum gain (hindari silence total)
-    private const val WIENER_BETA       = 0.98f // Temporal smoothing Wiener filter
-
-    // State per instance
-    private val noiseEstimate   = FloatArray(FFT_SIZE / 2 + 1)
-    private val prevGain        = FloatArray(FFT_SIZE / 2 + 1) { 1f }
-    private var frameCount      = 0
-    private var noiseInitialized = false
-
-    /**
-     * Process array of ShortArray audio frames dengan noise reduction.
-     * Input: raw PCM 16-bit mono @ 16kHz
-     * Output: processed PCM (same size)
-     */
-    fun processShortArray(input: ShortArray, length: Int): ShortArray {
-        if (length < FFT_SIZE) return input
-
-        val output = input.copyOf()
-        val floatBuf = FloatArray(length) { input[it] / 32768f }
-
-        // Process frame by frame dengan overlap-add
-        val processedFloat = processFrames(floatBuf)
-
-        // Convert back to short
-        for (i in 0 until minOf(length, processedFloat.size)) {
-            output[i] = (processedFloat[i] * 32768f).toInt()
-                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                .toShort()
-        }
-        return output
+    private val noiseEst   = FloatArray(FRAME_SIZE / 2 + 1)
+    private val prevGain   = FloatArray(FRAME_SIZE / 2 + 1) { 1f }
+    private val hannWin    = FloatArray(FRAME_SIZE) { k ->
+        (0.5 * (1.0 - cos(2.0 * PI * k / (FRAME_SIZE - 1)))).toFloat()
     }
 
-    /**
-     * Process ByteArray (PCM little-endian 16-bit)
-     */
+    @Volatile private var frameIdx  = 0
+    @Volatile private var noiseReady = false
+
+    fun reset() {
+        noiseEst.fill(0f)
+        prevGain.fill(1f)
+        frameIdx  = 0
+        noiseReady = false
+    }
+
+    /** Process ShortArray PCM — returns cleaned ShortArray same size */
+    fun processShortArray(input: ShortArray, length: Int): ShortArray {
+        if (length < FRAME_SIZE) return input
+        val floats = FloatArray(length) { if (it < length) input[it] / 32768f else 0f }
+        val out    = processSignal(floats)
+        return ShortArray(length) { i ->
+            if (i < out.size)
+                (out[i] * 32768f).toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    .toShort()
+            else input[i]
+        }
+    }
+
+    /** Process ByteArray PCM little-endian 16-bit */
     fun processByteArray(input: ByteArray): ByteArray {
-        val shorts = ShortArray(input.size / 2)
-        for (i in shorts.indices) {
+        val n = input.size / 2
+        val shorts = ShortArray(n) { i ->
             val lo = input[i * 2].toInt() and 0xFF
             val hi = input[i * 2 + 1].toInt()
-            shorts[i] = ((hi shl 8) or lo).toShort()
+            ((hi shl 8) or lo).toShort()
         }
-        val processed = processShortArray(shorts, shorts.size)
-        val result = ByteArray(processed.size * 2)
-        for (i in processed.indices) {
-            result[i * 2]     = (processed[i].toInt() and 0xFF).toByte()
-            result[i * 2 + 1] = (processed[i].toInt() shr 8).toByte()
+        val clean = processShortArray(shorts, n)
+        return ByteArray(clean.size * 2) { i ->
+            val s = clean[i / 2].toInt()
+            if (i % 2 == 0) (s and 0xFF).toByte() else (s shr 8).toByte()
         }
-        return result
     }
 
-    /**
-     * Reset state — panggil saat mulai recording baru
-     */
-    fun reset() {
-        noiseEstimate.fill(0f)
-        prevGain.fill(1f)
-        frameCount = 0
-        noiseInitialized = false
-    }
+    // ── Core processing ──────────────────────────────────────────────
 
-    // ─── Internal Processing ──────────────────────────────────────────────────
-
-    private fun processFrames(signal: FloatArray): FloatArray {
+    private fun processSignal(signal: FloatArray): FloatArray {
         val output = FloatArray(signal.size)
-        val window = hannWindow(FFT_SIZE)
+        val scale  = FloatArray(signal.size)
         var pos = 0
 
-        while (pos + FFT_SIZE <= signal.size) {
-            // Extract + window frame
-            val frame = FloatArray(FFT_SIZE) { signal[pos + it] * window[it] }
+        while (pos + FRAME_SIZE <= signal.size) {
+            val frame = FloatArray(FRAME_SIZE) { signal[pos + it] * hannWin[it] }
 
-            // FFT
-            val real = frame.copyOf()
-            val imag = FloatArray(FFT_SIZE)
-            fftInPlace(real, imag, false)
+            val re = FloatArray(FRAME_SIZE)
+            val im = FloatArray(FRAME_SIZE)
+            frame.copyInto(re)
+            fft(re, im, false)
 
-            // Magnitude spectrum (hanya positive frequencies)
-            val halfSize = FFT_SIZE / 2 + 1
-            val mag = FloatArray(halfSize) { sqrt(real[it].pow(2) + imag[it].pow(2)) }
+            val half = FRAME_SIZE / 2 + 1
+            val mag  = FloatArray(half) { k -> sqrt(re[k] * re[k] + im[k] * im[k]) }
 
-            // Update atau gunakan noise estimate
-            if (!noiseInitialized || frameCount < NOISE_FRAMES) {
-                updateNoiseEstimate(mag)
-                frameCount++
-                if (frameCount >= NOISE_FRAMES) noiseInitialized = true
+            // Noise estimation
+            if (!noiseReady) {
+                if (frameIdx == 0) mag.copyInto(noiseEst)
+                else for (k in 0 until half) noiseEst[k] = (noiseEst[k] * frameIdx + mag[k]) / (frameIdx + 1)
+                frameIdx++
+                if (frameIdx >= NOISE_FRAMES) noiseReady = true
             } else {
-                // Update noise estimate adaptif (untuk noise yang berubah lambat)
-                updateNoiseEstimateAdaptive(mag)
-            }
-
-            // Spectral subtraction gain
-            val gain = FloatArray(halfSize) { k ->
-                val snr = if (noiseEstimate[k] > 0f)
-                    (mag[k].pow(2) - SUBTRACTION_ALPHA * noiseEstimate[k].pow(2)) /
-                    mag[k].pow(2).coerceAtLeast(1e-10f)
-                else 1f
-
-                // Wiener filter temporal smoothing
-                val wienerGain = sqrt(snr.coerceAtLeast(SPECTRAL_FLOOR.pow(2)))
-                val smoothed   = WIENER_BETA * prevGain[k] + (1 - WIENER_BETA) * wienerGain
-                prevGain[k] = smoothed
-                smoothed.coerceIn(SPECTRAL_FLOOR, 1f)
-            }
-
-            // Apply gain ke spectrum
-            for (k in 0 until halfSize) {
-                real[k] *= gain[k]
-                imag[k] *= gain[k]
-            }
-
-            // Mirror spectrum untuk IFFT (real signal)
-            for (k in 1 until FFT_SIZE / 2) {
-                real[FFT_SIZE - k] = real[k]
-                imag[FFT_SIZE - k] = -imag[k]
-            }
-
-            // IFFT
-            fftInPlace(real, imag, true)
-
-            // Overlap-add ke output
-            for (i in 0 until FFT_SIZE) {
-                val outIdx = pos + i
-                if (outIdx < output.size) {
-                    output[outIdx] += real[i] * window[i] / (FFT_SIZE.toFloat() / HOP_SIZE / 2)
+                val avgMag = mag.average().toFloat()
+                val avgNoise = noiseEst.average().toFloat()
+                if (avgMag < avgNoise * 1.6f) {
+                    for (k in 0 until half)
+                        noiseEst[k] = 0.95f * noiseEst[k] + 0.05f * mag[k]
                 }
             }
 
+            // Compute gain per bin
+            val gain = FloatArray(half) { k ->
+                val n2  = noiseEst[k] * noiseEst[k]
+                val m2  = (mag[k] * mag[k]).coerceAtLeast(1e-10f)
+                val snr = ((m2 - SUBTRACT_ALPHA * n2) / m2).coerceAtLeast(FLOOR_GAIN * FLOOR_GAIN)
+                val g   = sqrt(snr)
+                val sg  = SMOOTH_ALPHA * prevGain[k] + (1f - SMOOTH_ALPHA) * g
+                prevGain[k] = sg
+                sg.coerceIn(FLOOR_GAIN, 1f)
+            }
+
+            // Apply gain
+            for (k in 0 until half) { re[k] *= gain[k]; im[k] *= gain[k] }
+            for (k in 1 until FRAME_SIZE / 2) {
+                re[FRAME_SIZE - k] =  re[k]
+                im[FRAME_SIZE - k] = -im[k]
+            }
+
+            fft(re, im, true)
+
+            // Overlap-add
+            val norm = FRAME_SIZE.toFloat() / HOP_SIZE / 2f
+            for (i in 0 until FRAME_SIZE) {
+                val idx = pos + i
+                if (idx < output.size) {
+                    output[idx] += re[i] * hannWin[i] / norm
+                    scale[idx]  += hannWin[i] * hannWin[i]
+                }
+            }
             pos += HOP_SIZE
         }
 
+        // Normalize by overlap
+        for (i in output.indices) if (scale[i] > 1e-6f) output[i] /= scale[i]
         return output
     }
 
-    private fun updateNoiseEstimate(mag: FloatArray) {
-        if (frameCount == 0) {
-            mag.copyInto(noiseEstimate)
-        } else {
-            for (k in mag.indices) {
-                noiseEstimate[k] = (noiseEstimate[k] * frameCount + mag[k]) / (frameCount + 1)
-            }
-        }
-    }
+    // ── Iterative Cooley-Tukey FFT ───────────────────────────────────
 
-    private fun updateNoiseEstimateAdaptive(mag: FloatArray) {
-        // Update hanya kalau magnitude rendah (kemungkinan silence/noise only)
-        val avgMag = mag.average().toFloat()
-        val avgNoise = noiseEstimate.average().toFloat()
-        if (avgMag < avgNoise * 1.5f) {
-            for (k in mag.indices) {
-                noiseEstimate[k] = NOISE_ALPHA * noiseEstimate[k] + (1 - NOISE_ALPHA) * mag[k]
-            }
-        }
-    }
-
-    // ─── FFT (Cooley-Tukey iterative) ────────────────────────────────────────
-
-    private fun fftInPlace(real: FloatArray, imag: FloatArray, inverse: Boolean) {
-        val n = real.size
-        val log2n = log2(n.toDouble()).toInt()
-
-        // Bit reversal
+    private fun fft(re: FloatArray, im: FloatArray, inverse: Boolean) {
+        val n = re.size
+        // Bit-reversal permutation
         var j = 0
         for (i in 1 until n) {
             var bit = n shr 1
-            while (j and bit != 0) { j = j xor bit; bit = bit shr 1 }
+            while ((j and bit) != 0) { j = j xor bit; bit = bit shr 1 }
             j = j xor bit
             if (i < j) {
-                var tmp = real[i]; real[i] = real[j]; real[j] = tmp
-                tmp = imag[i]; imag[i] = imag[j]; imag[j] = tmp
+                var t = re[i]; re[i] = re[j]; re[j] = t
+                t = im[i]; im[i] = im[j]; im[j] = t
             }
         }
-
         // FFT stages
         var len = 2
         while (len <= n) {
-            val ang = 2 * PI / len * (if (inverse) -1 else 1)
-            val wRe = cos(ang).toFloat()
-            val wIm = sin(ang).toFloat()
-            var i = 0
-            while (i < n) {
+            val half = len / 2
+            val ang  = (if (inverse) -1.0 else 1.0) * 2.0 * PI / len
+            val wRe  = cos(ang).toFloat()
+            val wIm  = sin(ang).toFloat()
+            var start = 0
+            while (start < n) {
                 var curRe = 1f; var curIm = 0f
-                for (k in 0 until len / 2) {
-                    val uRe = real[i + k]; val uIm = imag[i + k]
-                    val vRe = real[i + k + len/2] * curRe - imag[i + k + len/2] * curIm
-                    val vIm = real[i + k + len/2] * curIm + imag[i + k + len/2] * curRe
-                    real[i + k] = uRe + vRe; imag[i + k] = uIm + vIm
-                    real[i + k + len/2] = uRe - vRe; imag[i + k + len/2] = uIm - vIm
-                    val newRe = curRe * wRe - curIm * wIm
-                    curIm = curRe * wIm + curIm * wRe; curRe = newRe
+                for (k in 0 until half) {
+                    val uRe = re[start + k]
+                    val uIm = im[start + k]
+                    val vRe = re[start + k + half] * curRe - im[start + k + half] * curIm
+                    val vIm = re[start + k + half] * curIm + im[start + k + half] * curRe
+                    re[start + k]        = uRe + vRe
+                    im[start + k]        = uIm + vIm
+                    re[start + k + half] = uRe - vRe
+                    im[start + k + half] = uIm - vIm
+                    val nRe = curRe * wRe - curIm * wIm
+                    curIm = curRe * wIm + curIm * wRe
+                    curRe = nRe
                 }
-                i += len
+                start += len
             }
-            len *= 2
+            len = len shl 1
         }
-
-        if (inverse) {
-            for (i in real.indices) { real[i] /= n; imag[i] /= n }
-        }
-    }
-
-    private fun hannWindow(size: Int) = FloatArray(size) {
-        (0.5 * (1 - cos(2 * PI * it / (size - 1)))).toFloat()
+        if (inverse) { val inv = 1f / n; for (i in re.indices) { re[i] *= inv; im[i] *= inv } }
     }
 }
