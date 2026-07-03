@@ -76,6 +76,9 @@ class ContinuousGroqRecorder(
             SAMPLE_RATE, CHANNELS, ENCODING, bufSize
         ).also { it.startRecording() }
 
+        // ✅ Reset noise reducer state untuk sesi baru
+        AudioNoiseReducer.reset()
+
         // Job 1: rekam PCM terus, simpan ke file final DAN buffer chunk
         recordJob = scope.launch {
             val pcmStream = ByteArrayOutputStream() // akumulasi semua PCM untuk file final
@@ -85,15 +88,18 @@ class ContinuousGroqRecorder(
                 val read = audioRecord?.read(shortBuf, 0, shortBuf.size) ?: 0
                 if (read <= 0) continue
 
-                // Amplitude untuk waveform
+                // ✅ Noise reduction — filter gema & background noise
+                val cleanBuf = AudioNoiseReducer.processShortArray(shortBuf, read)
+
+                // Amplitude untuk waveform (dari buffer bersih)
                 var sum = 0.0
-                for (i in 0 until read) sum += Math.abs(shortBuf[i].toInt())
+                for (i in 0 until read) sum += Math.abs(cleanBuf[i].toInt())
                 val amp = (sum / read / 32768.0 * 28.0).toFloat()
                 withContext(Dispatchers.Main) { onAmplitude(amp) }
 
                 // Convert short→byte (little endian)
                 val bb = ByteBuffer.allocate(read * 2).order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until read) bb.putShort(shortBuf[i])
+                for (i in 0 until read) bb.putShort(cleanBuf[i])
                 val rawBytes = bb.array()  // ukuran persis read*2
 
                 // Simpan ke akumulasi file final

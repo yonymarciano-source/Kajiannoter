@@ -68,6 +68,9 @@ class AudioRecordManager(private val onAmplitude: (Float) -> Unit) {
         isRecording = true
         audioRecord?.startRecording()
 
+        // ✅ Reset noise reducer state untuk sesi baru
+        AudioNoiseReducer.reset()
+
         recordingJob = scope.launch {
             try {
                 RandomAccessFile(file, "rw").use { raf ->
@@ -77,6 +80,12 @@ class AudioRecordManager(private val onAmplitude: (Float) -> Unit) {
                     while (isRecording) {
                         val read = audioRecord?.read(shortBuf, 0, shortBuf.size) ?: 0
                         if (read <= 0) continue
+
+                        // ✅ Noise reduction — filter gema & background noise
+                        val cleanBuf = AudioNoiseReducer.processShortArray(shortBuf, read)
+                        // Copy hasil bersih ke shortBuf supaya dipakai di bawah
+                        cleanBuf.copyInto(shortBuf, endIndex = read)
+
                         val amp = shortBuf.take(read).map { Math.abs(it.toInt()) }.average().toFloat()
                         withContext(Dispatchers.Main) { onAmplitude(amp / 32768f * 28f) }
                         // Fix: tulis hanya read*2 bytes, bukan seluruh buffer
