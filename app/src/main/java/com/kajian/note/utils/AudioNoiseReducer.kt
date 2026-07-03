@@ -13,10 +13,10 @@ object AudioNoiseReducer {
 
     private const val FRAME_SIZE     = 512
     private const val HOP_SIZE       = 256
-    private const val NOISE_FRAMES   = 8
-    private const val SUBTRACT_ALPHA = 1.8f
-    private const val FLOOR_GAIN     = 0.07f
-    private const val SMOOTH_ALPHA   = 0.85f
+    private const val NOISE_FRAMES   = 15    // lebih banyak frame untuk estimasi noise yang akurat
+    private const val SUBTRACT_ALPHA = 1.0f  // diturunkan — tidak terlalu agresif
+    private const val FLOOR_GAIN     = 0.3f  // dinaikkan — suara jauh tidak hilang
+    private const val SMOOTH_ALPHA   = 0.70f // lebih responsif
 
     private val noiseEst   = FloatArray(FRAME_SIZE / 2 + 1)
     private val prevGain   = FloatArray(FRAME_SIZE / 2 + 1) { 1f }

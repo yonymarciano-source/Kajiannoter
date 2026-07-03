@@ -12,7 +12,7 @@ class PreferencesManager(context: Context) {
     fun getRecordingLanguage(): String = prefs.getString("rec_lang", "auto") ?: "auto"
     fun setRecordingLanguage(lang: String) = prefs.edit().putString("rec_lang", lang).apply()
 
-    fun getRecordMode(): String = prefs.getString("record_mode", "LANGSUNG") ?: "LANGSUNG"
+    fun getRecordMode(): String = prefs.getString("record_mode", "GROQ") ?: "GROQ"
     fun setRecordMode(mode: String) = prefs.edit().putString("record_mode", mode).apply()
 
     fun getAudioMode(): String = prefs.getString("audio_mode", "NORMAL") ?: "NORMAL"

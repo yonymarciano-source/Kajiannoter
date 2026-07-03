@@ -356,7 +356,7 @@ class RecordFragment : Fragment(), SpeechHelper.Callback {
                 timerRunning = true
                 handler.post(timerTick)
             }
-            hasGroqKey && savedMode != "STT" -> {
+            savedMode == "GROQ" && hasGroqKey -> {
                 useContinuousGroq = true
                 b.tvPartial.text = "🎙️ Merekam... teks muncul tiap ~25 detik"
                 continuousRec = ContinuousGroqRecorder(
